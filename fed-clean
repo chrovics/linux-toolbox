@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# fed-clean - Safe cleanup script for Fedora (dry-run by default)
+# Usage: fed-clean [-a|--apply] [--days <N>] [-h|--help]
+
+set -euo pipefail
+
+# Color handling
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RED=$'\033[31m'
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    BLUE=$'\033[34m'
+    CYAN=$'\033[36m'
+    BOLD=$'\033[1m'
+    RESET=$'\033[0m'
+else
+    RED=''
+    GREEN=''
+    YELLOW=''
+    BLUE=''
+    CYAN=''
+    BOLD=''
+    RESET=''
+fi
+
+APPLY=false
+DAYS=14
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [-a|--apply] [--days <N>] [-h|--help]
+
+Safe cleanup script for Fedora. Defaults to DRY-RUN mode.
+
+Tasks (skipped gracefully if tool not installed):
+  - Clear old dnf cache (dnf clean packages / dnf5 clean packages)
+  - Vacuum journalctl logs older than N days (default: 14)
+  - Remove unused Flatpak runtimes (flatpak uninstall --unused)
+  - Prune dangling Docker images (docker image prune -f)
+  - Prune dangling Podman images (podman image prune -f)
+
+Options:
+  -a, --apply       Actually perform cleanup (default: dry-run)
+  --days <N>        Journal vacuum window in days (default: 14)
+  -h, --help        Show this help and exit
+
+Examples:
+  $(basename "$0")           # Dry run - shows what would be done
+  $(basename "$0") --apply   # Actually clean
+  $(basename "$0") -a --days 7  # Clean journals older than 7 days
+EOF
+}
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -a|--apply)
+            APPLY=true
+            shift
+            ;;
+        --days)
+            if [[ -z "${2:-}" || ! "${2}" =~ ^[0-9]+$ ]]; then
+                echo "Error: --days requires a numeric argument" >&2
+                exit 1
+            fi
+            DAYS="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown option: $1" >&2
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+print_section() {
+    printf "%s%s%s\n" "${BOLD}${BLUE}" "$1" "${RESET}"
+}
+
+print_task() {
+    printf "  %s%-30s%s" "${CYAN}" "$1" "${RESET}"
+}
+
+print_dryrun() {
+    printf " %s[DRY-RUN]%s %s\n" "${YELLOW}" "${RESET}" "$1"
+}
+
+print_done() {
+    printf " %s[DONE]%s %s\n" "${GREEN}" "${RESET}" "$1"
+}
+
+print_skipped() {
+    printf " %s[SKIPPED]%s %s\n" "${BLUE}" "${RESET}" "$1"
+}
+
+print_error() {
+    printf " %s[ERROR]%s %s\n" "${RED}" "${RESET}" "$1"
+}
+
+print_info() {
+    printf "    %s%s%s\n" "${CYAN}" "$1" "${RESET}"
+}
+
+# Track space freed
+TOTAL_FREED=0
+
+# Helper to get directory size in bytes
+get_size_bytes() {
+    local path="$1"
+    if [[ -d "$path" ]]; then
+        du -sb "$path" 2>/dev/null | awk '{print $1}' || echo 0
+    else
+        echo 0
+    fi
+}
+
+# Helper to format bytes human-readable
+format_bytes() {
+    local bytes="$1"
+    if [[ $bytes -ge 1073741824 ]]; then
+        awk -v b="$bytes" 'BEGIN { printf "%.2f GiB", b/1073741824 }'
+    elif [[ $bytes -ge 1048576 ]]; then
+        awk -v b="$bytes" 'BEGIN { printf "%.2f MiB", b/1048576 }'
+    elif [[ $bytes -ge 1024 ]]; then
+        awk -v b="$bytes" 'BEGIN { printf "%.2f KiB", b/1024 }'
+    else
+        echo "${bytes} B"
+    fi
+}
+
+# --- DNF Cache ---
+print_section "DNF Cache"
+
+DNF_CACHE_SIZE=0
+if command -v dnf5 >/dev/null 2>&1; then
+    DNF_CMD="dnf5"
+    CACHE_DIR="/var/cache/dnf5"
+elif command -v dnf >/dev/null 2>&1; then
+    DNF_CMD="dnf"
+    CACHE_DIR="/var/cache/dnf"
+else
+    DNF_CMD=""
+fi
+
+if [[ -n "${DNF_CMD}" ]]; then
+    DNF_CACHE_SIZE=$(get_size_bytes "$CACHE_DIR")
+    print_task "DNF cache (${CACHE_DIR}):"
+    print_info "Current size: $(format_bytes ${DNF_CACHE_SIZE})"
+    if [[ "$APPLY" == true ]]; then
+        if sudo ${DNF_CMD} clean packages 2>/dev/null; then
+            NEW_SIZE=$(get_size_bytes "$CACHE_DIR")
+            FREED=$((DNF_CACHE_SIZE - NEW_SIZE))
+            TOTAL_FREED=$((TOTAL_FREED + FREED))
+            print_done "Freed $(format_bytes ${FREED})"
+        else
+            print_error "Failed to clean DNF cache (sudo required?)"
+        fi
+    else
+        print_dryrun "Would run: sudo ${DNF_CMD} clean packages"
+    fi
+else
+    print_task "DNF cache:"
+    print_skipped "dnf/dnf5 not found"
+fi
+
+echo
+
+# --- Journalctl ---
+print_section "Journalctl Logs"
+
+print_task "Journal vacuum (>${DAYS}d):"
+if command -v journalctl >/dev/null 2>&1; then
+    # Get current journal size
+    JOURNAL_SIZE_BEFORE=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9]+' | head -1 || echo 0)
+    if [[ "$APPLY" == true ]]; then
+        if sudo journalctl --vacuum-time="${DAYS}d" 2>/dev/null; then
+            JOURNAL_SIZE_AFTER=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9]+' | head -1 || echo 0)
+            FREED=$((JOURNAL_SIZE_BEFORE - JOURNAL_SIZE_AFTER))
+            TOTAL_FREED=$((TOTAL_FREED + FREED))
+            print_done "Freed $(format_bytes ${FREED})"
+        else
+            print_error "Failed to vacuum journal (sudo required?)"
+        fi
+    else
+        print_dryrun "Would run: sudo journalctl --vacuum-time=${DAYS}d"
+        print_info "Current journal size: $(format_bytes ${JOURNAL_SIZE_BEFORE})"
+    fi
+else
+    print_skipped "journalctl not found"
+fi
+
+echo
+
+# --- Flatpak ---
+print_section "Flatpak"
+
+print_task "Unused runtimes:"
+if command -v flatpak >/dev/null 2>&1; then
+    UNUSED=$(flatpak list --unused --columns=application,runtime,size 2>/dev/null | tail -n +2 || true)
+    if [[ -n "${UNUSED}" ]]; then
+        print_info "Found unused:"
+        echo "${UNUSED}" | while IFS=$'\t' read -r app runtime size; do
+            printf "    %s (%s) - %s\n" "${app}" "${runtime}" "${size}"
+        done
+        if [[ "$APPLY" == true ]]; then
+            if flatpak uninstall --unused -y 2>/dev/null; then
+                print_done "Removed unused runtimes"
+            else
+                print_error "Failed to remove unused Flatpak runtimes"
+            fi
+        else
+            print_dryrun "Would run: flatpak uninstall --unused -y"
+        fi
+    else
+        print_done "No unused runtimes found"
+    fi
+else
+    print_skipped "flatpak not found"
+fi
+
+echo
+
+# --- Docker ---
+print_section "Docker"
+
+print_task "Dangling images:"
+if command -v docker >/dev/null 2>&1; then
+    DANGLING=$(docker images -f "dangling=true" -q 2>/dev/null || true)
+    if [[ -n "${DANGLING}" ]]; then
+        COUNT=$(echo "${DANGLING}" | wc -l)
+        print_info "Found ${COUNT} dangling image(s)"
+        if [[ "$APPLY" == true ]]; then
+            if docker image prune -f 2>/dev/null; then
+                print_done "Pruned dangling images"
+            else
+                print_error "Failed to prune Docker images"
+            fi
+        else
+            print_dryrun "Would run: docker image prune -f"
+        fi
+    else
+        print_done "No dangling images"
+    fi
+else
+    print_skipped "docker not found"
+fi
+
+echo
+
+# --- Podman ---
+print_section "Podman"
+
+print_task "Dangling images:"
+if command -v podman >/dev/null 2>&1; then
+    DANGLING=$(podman images -f "dangling=true" -q 2>/dev/null || true)
+    if [[ -n "${DANGLING}" ]]; then
+        COUNT=$(echo "${DANGLING}" | wc -l)
+        print_info "Found ${COUNT} dangling image(s)"
+        if [[ "$APPLY" == true ]]; then
+            if podman image prune -f 2>/dev/null; then
+                print_done "Pruned dangling images"
+            else
+                print_error "Failed to prune Podman images"
+            fi
+        else
+            print_dryrun "Would run: podman image prune -f"
+        fi
+    else
+        print_done "No dangling images"
+    fi
+else
+    print_skipped "podman not found"
+fi
+
+echo
+
+# --- Summary ---
+print_section "Summary"
+if [[ "$APPLY" == true ]]; then
+    print_done "Cleanup complete. Total space freed: $(format_bytes ${TOTAL_FREED})"
+else
+    print_dryrun "Dry-run complete. Run with --apply to perform cleanup."
+fi
+
+exit 0

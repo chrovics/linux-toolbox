@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# vm-toggle - Manage QEMU/KVM virtual machines via virsh
+# Usage: vm-toggle [list] | <vm-name> [start|stop|status|reboot] [--force] [-c|--connect <uri>]
+
+set -euo pipefail
+
+# Color handling
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RED=$'\033[31m'
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    BLUE=$'\033[34m'
+    CYAN=$'\033[36m'
+    GRAY=$'\033[90m'
+    BOLD=$'\033[1m'
+    RESET=$'\033[0m'
+else
+    RED=''
+    GREEN=''
+    YELLOW=''
+    BLUE=''
+    CYAN=''
+    GRAY=''
+    BOLD=''
+    RESET=''
+fi
+
+CONNECT_URI="qemu:///system"
+FORCE=false
+ACTION=""
+VM_NAME=""
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [list] | <vm-name> [start|stop|status|reboot] [--force] [-c|--connect <uri>]
+
+Manage QEMU/KVM virtual machines via virsh.
+
+Commands:
+  (no args) / list        List all VMs with color-coded state
+  <vm-name>               Toggle VM (start if shut off, shutdown if running)
+  <vm-name> start         Start the VM
+  <vm-name> stop          Gracefully shutdown the VM
+  <vm-name> status        Show VM state
+  <vm-name> reboot        Reboot the VM
+
+Options:
+  --force                 Use 'virsh destroy' (hard power off) if VM refuses to shutdown
+  -c, --connect <uri>     Libvirt connection URI (default: qemu:///system)
+  -h, --help              Show this help and exit
+
+Examples:
+  $(basename "$0")                    # List all VMs
+  $(basename "$0") my-vm              # Toggle my-vm
+  $(basename "$0") my-vm start        # Start my-vm
+  $(basename "$0") my-vm stop --force # Force stop my-vm
+  $(basename "$0") -c qemu:///session my-vm status
+EOF
+}
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -c|--connect)
+            if [[ -z "${2:-}" ]]; then
+                echo "Error: --connect requires an argument" >&2
+                exit 1
+            fi
+            CONNECT_URI="$2"
+            shift 2
+            ;;
+        --force)
+            FORCE=true
+            shift
+            ;;
+        list)
+            ACTION="list"
+            shift
+            ;;
+        start|stop|status|reboot)
+            ACTION="$1"
+            shift
+            ;;
+        *)
+            if [[ -z "${VM_NAME}" ]]; then
+                VM_NAME="$1"
+            else
+                echo "Error: Unexpected argument: $1" >&2
+                usage
+                exit 1
+            fi
+            shift
+            ;;
+    esac
+done
+
+# Default to list if no VM name and no explicit action
+if [[ -z "${VM_NAME}" && -z "${ACTION}" ]]; then
+    ACTION="list"
+fi
+
+# Verify virsh is available
+if ! command -v virsh >/dev/null 2>&1; then
+    echo "Error: virsh not found. Install libvirt-client." >&2
+    exit 1
+fi
+
+# Helper to run virsh with connection URI
+virsh_cmd() {
+    virsh --connect "${CONNECT_URI}" "$@"
+}
+
+# Get all VMs as associative arrays
+declare -A VM_STATES
+declare -A VM_IDS
+
+# Populate VM info
+while IFS= read -r line; do
+    # Skip header and empty lines
+    [[ -z "${line}" ]] && continue
+    [[ "${line}" =~ ^[[:space:]]*Id ]] && continue
+    [[ "${line}" =~ ^[[:space:]]*-- ]] && continue
+
+    # Parse: Id Name State
+    id=$(echo "${line}" | awk '{print $1}')
+    name=$(echo "${line}" | awk '{print $2}')
+    state=$(echo "${line}" | cut -d' ' -f3-)
+
+    if [[ -n "${name}" ]]; then
+        VM_STATES["${name}"]="${state}"
+        VM_IDS["${name}"]="${id}"
+    fi
+done < <(virsh_cmd list --all --name 2>/dev/null | while read -r name; do
+    [[ -z "${name}" ]] && continue
+    state=$(virsh_cmd domstate "${name}" 2>/dev/null || echo "unknown")
+    id=$(virsh_cmd domid "${name}" 2>/dev/null || echo "-")
+    echo "${id} ${name} ${state}"
+done)
+
+# Color for state
+color_for_state() {
+    local state="$1"
+    case "${state,,}" in
+        running) echo "${GREEN}" ;;
+        "shut off"|shutoff) echo "${GRAY}" ;;
+        paused) echo "${YELLOW}" ;;
+        *) echo "${CYAN}" ;;
+    esac
+}
+
+# List VMs
+if [[ "${ACTION}" == "list" ]]; then
+    if [[ ${#VM_STATES[@]} -eq 0 ]]; then
+        echo "No VMs found."
+        exit 0
+    fi
+
+    printf "%s%s%-20s %s%s\n" "${BOLD}" "${CYAN}" "NAME" "STATE" "${RESET}"
+    printf "%s%s-------------------- %s%s\n" "${GRAY}" "" "" "${RESET}"
+
+    # Sort VM names
+    for name in $(printf '%s\n' "${!VM_STATES[@]}" | sort); do
+        state="${VM_STATES[${name}]}"
+        color=$(color_for_state "${state}")
+        printf "%s%-20s%s %s%s%s\n" "${CYAN}" "${name}" "${RESET}" "${color}" "${state}" "${RESET}"
+    done
+    exit 0
+fi
+
+# Validate VM exists
+if [[ -z "${VM_NAME}" ]]; then
+    echo "Error: VM name required" >&2
+    usage
+    exit 1
+fi
+
+if [[ -z "${VM_STATES[${VM_NAME}]:-}" ]]; then
+    echo "Error: VM '${VM_NAME}' not found." >&2
+    if [[ ${#VM_STATES[@]} -gt 0 ]]; then
+        echo "Available VMs:" >&2
+        for name in $(printf '%s\n' "${!VM_STATES[@]}" | sort); do
+            echo "  ${name}" >&2
+        done
+    fi
+    exit 1
+fi
+
+CURRENT_STATE="${VM_STATES[${VM_NAME}]}"
+
+# Default action: toggle
+if [[ -z "${ACTION}" ]]; then
+    case "${CURRENT_STATE,,}" in
+        running)
+            ACTION="stop"
+            ;;
+        "shut off"|shutoff)
+            ACTION="start"
+            ;;
+        *)
+            echo "Error: Cannot toggle VM in state '${CURRENT_STATE}'. Use explicit action." >&2
+            exit 1
+            ;;
+    esac
+fi
+
+# Execute action
+case "${ACTION}" in
+    start)
+        if [[ "${CURRENT_STATE,,}" == "running" ]]; then
+            echo "VM '${VM_NAME}' is already running."
+            exit 0
+        fi
+        echo "Starting VM '${VM_NAME}'..."
+        if virsh_cmd start "${VM_NAME}"; then
+            echo "VM '${VM_NAME}' started."
+        else
+            echo "Error: Failed to start VM '${VM_NAME}'." >&2
+            exit 1
+        fi
+        ;;
+    stop)
+        if [[ "${CURRENT_STATE,,}" == "shut off" || "${CURRENT_STATE,,}" == "shutoff" ]]; then
+            echo "VM '${VM_NAME}' is already shut off."
+            exit 0
+        fi
+        echo "Shutting down VM '${VM_NAME}'..."
+        if virsh_cmd shutdown "${VM_NAME}"; then
+            echo "Shutdown signal sent to '${VM_NAME}'."
+        else
+            echo "Error: Failed to shutdown VM '${VM_NAME}'." >&2
+            exit 1
+        fi
+        ;;
+    status)
+        printf "%s%-20s%s %s%s%s\n" "${CYAN}" "${VM_NAME}" "${RESET}" "$(color_for_state "${CURRENT_STATE}")" "${CURRENT_STATE}" "${RESET}"
+        ;;
+    reboot)
+        if [[ "${CURRENT_STATE,,}" != "running" ]]; then
+            echo "Error: VM '${VM_NAME}' is not running (state: ${CURRENT_STATE})." >&2
+            exit 1
+        fi
+        echo "Rebooting VM '${VM_NAME}'..."
+        if virsh_cmd reboot "${VM_NAME}"; then
+            echo "Reboot signal sent to '${VM_NAME}'."
+        else
+            echo "Error: Failed to reboot VM '${VM_NAME}'." >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "Error: Unknown action '${ACTION}'" >&2
+        usage
+        exit 1
+        ;;
+esac
+
+exit 0

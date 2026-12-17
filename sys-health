@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# sys-health - Print a concise, color-coded terminal snapshot of the Fedora host
+# Usage: sys-health [-h|--help]
+
+set -euo pipefail
+
+# Color handling
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RED=$'\033[31m'
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    BLUE=$'\033[34m'
+    CYAN=$'\033[36m'
+    BOLD=$'\033[1m'
+    RESET=$'\033[0m'
+else
+    RED=''
+    GREEN=''
+    YELLOW=''
+    BLUE=''
+    CYAN=''
+    BOLD=''
+    RESET=''
+fi
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [-h|--help]
+
+Print a concise, color-coded terminal snapshot of the Fedora host:
+  - CPU & RAM pressure (load average, cores, RAM/swap usage)
+  - Disk usage (highlighted at >=80% yellow, >=90% red)
+  - Failed systemd units (system and user)
+  - Recent boot errors from journalctl
+
+Options:
+  -h, --help    Show this help and exit
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+fi
+
+print_section() {
+    printf "%s%s%s\n" "${BOLD}${BLUE}" "$1" "${RESET}"
+}
+
+print_kv() {
+    printf "  %s%-20s%s %s\n" "${CYAN}" "$1" "${RESET}" "$2"
+}
+
+print_ok() {
+    printf "  %s%s%s\n" "${GREEN}" "$1" "${RESET}"
+}
+
+print_warn() {
+    printf "  %s%s%s\n" "${YELLOW}" "$1" "${RESET}"
+}
+
+print_err() {
+    printf "  %s%s%s\n" "${RED}" "$1" "${RESET}"
+}
+
+# --- CPU & RAM ---
+print_section "CPU & RAM"
+
+# Load average and CPU cores
+if [[ -r /proc/loadavg ]]; then
+    read -r load1 load5 load15 _ < /proc/loadavg
+    cores=$(nproc 2>/dev/null || echo "?")
+    print_kv "Load (1/5/15):" "${load1}, ${load5}, ${load15} (${cores} cores)"
+fi
+
+# RAM and swap via free -h
+if command -v free >/dev/null 2>&1; then
+    free -h | awk '
+        /^Mem:/ { printf "  \033[36m%-20s\033[0m %s / %s (%.0f%%)\n", "RAM:", $3, $2, $3/$2*100 }
+        /^Swap:/ { printf "  \033[36m%-20s\033[0m %s / %s\n", "Swap:", $3, $2 }
+    '
+fi
+
+echo
+
+# --- Disk Usage ---
+print_section "Disk Usage"
+
+# df -hP, exclude certain filesystem types and duplicate mounts
+df -hP -x tmpfs -x devtmpfs -x squashfs -x efivarfs 2>/dev/null | awk -v RED="${RED}" -v YELLOW="${YELLOW}" -v GREEN="${GREEN}" -v RESET="${RESET}" -v CYAN="${CYAN}" -v BOLD="${BOLD}" '
+    NR==1 { next }
+    {
+        # Remove trailing % from use%
+        use = $5
+        gsub(/%/, "", use)
+        use = use + 0
+
+        # Determine color
+        if (use >= 90) color = RED
+        else if (use >= 80) color = YELLOW
+        else color = GREEN
+
+        # Check for duplicate mount points (keep first occurrence)
+        if (!seen[$6]++) {
+            printf "  %s%-20s%s %s%3d%%%s %s (%s avail)\n", CYAN, $6, RESET, color, use, RESET, $1, $4
+        }
+    }
+'
+
+echo
+
+# --- Failed systemd units ---
+print_section "Failed systemd Units"
+
+failed_count=0
+
+# System units
+system_failed=$(systemctl --failed --no-legend --plain 2>/dev/null || true)
+if [[ -n "${system_failed}" ]]; then
+    print_err "System units:"
+    echo "${system_failed}" | while read -r unit load active sub description; do
+        printf "    %s%s%s\n" "${RED}" "${unit}" "${RESET}"
+    done
+    failed_count=$((failed_count + $(echo "${system_failed}" | wc -l)))
+else
+    print_ok "System units: None"
+fi
+
+# User units
+user_failed=$(systemctl --user --failed --no-legend --plain 2>/dev/null || true)
+if [[ -n "${user_failed}" ]]; then
+    print_err "User units:"
+    echo "${user_failed}" | while read -r unit load active sub description; do
+        printf "    %s%s%s\n" "${RED}" "${unit}" "${RESET}"
+    done
+    failed_count=$((failed_count + $(echo "${user_failed}" | wc -l)))
+else
+    print_ok "User units: None"
+fi
+
+if [[ ${failed_count} -eq 0 ]]; then
+    print_ok "All units healthy"
+fi
+
+echo
+
+# --- Recent boot errors ---
+print_section "Recent Boot Errors (journalctl -p err -b)"
+
+# Try to get journal errors, handle permission denial
+if journalctl -p err -b --no-pager -n 5 2>/dev/null | grep -q .; then
+    journalctl -p err -b --no-pager -n 5 2>/dev/null | sed "s/^/  /"
+else
+    # Check if it was a permission issue
+    if ! journalctl -p err -b --no-pager -n 5 >/dev/null 2>&1; then
+        print_warn "No boot errors (or insufficient permissions for journalctl)"
+    else
+        print_ok "No boot errors"
+    fi
+fi
+
+exit 0
