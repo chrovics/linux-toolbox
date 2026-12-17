@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Color setup (auto-disable if not a TTY or NO_COLOR is set)
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    RED=$'\033[0;31m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    RESET=$'\033[0m'
+else
+    GREEN="" YELLOW="" RED="" CYAN="" BOLD="" RESET=""
+fi
+
+usage() {
+    cat <<HELP
+Usage: $(basename "$0") [-h|--help]
+
+Check currently active OpenVPN sessions, tunnel interfaces, and assigned IPs.
+
+Options:
+  -h, --help    Show this help message and exit
+HELP
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+elif [[ $# -gt 0 ]]; then
+    printf '%sError:%s Unknown option: %s\n' "$RED" "$RESET" "$1" >&2
+    usage >&2
+    exit 1
+fi
+
+printf '%sOpenVPN Session Check%s\n' "$BOLD" "$RESET"
+printf '────────────────────────────────────\n'
+
+# 1. Check running OpenVPN processes
+vpn_procs="$(pgrep -a openvpn || true)"
+if [[ -n "$vpn_procs" ]]; then
+    printf '%s●%s Active OpenVPN process(es):\n' "$GREEN" "$RESET"
+    while IFS= read -r line; do
+        printf '  %s%s%s\n' "$CYAN" "$line" "$RESET"
+    done <<< "$vpn_procs"
+else
+    printf '%s●%s No active OpenVPN processes found.\n' "$YELLOW" "$RESET"
+fi
+
+# 2. Check tun/tap interfaces and IPv4 addresses
+printf '\n%sTunnel Interfaces:%s\n' "$BOLD" "$RESET"
+tun_found=0
+while IFS= read -r iface; do
+    [[ -z "$iface" ]] && continue
+    tun_found=1
+    ip_addr="$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{print $4}' | paste -sd ', ' -)"
+    if [[ -n "$ip_addr" ]]; then
+        printf '  %s%s%s  →  %s\n' "$GREEN" "$iface" "$RESET" "$ip_addr"
+    else
+        printf '  %s%s%s  →  (no IPv4 assigned)\n' "$YELLOW" "$iface" "$RESET"
+    fi
+done < <(ip -o link show | awk -F': ' '{print $2}' | grep -E '^(tun|tap)[0-9]+' || true)
+
+if [[ "$tun_found" -eq 0 ]]; then
+    printf '  %sNone active%s\n' "$RED" "$RESET"
+fi
