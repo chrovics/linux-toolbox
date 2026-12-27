@@ -9,11 +9,12 @@ usage() {
 Usage: toolbox <command> [args]
 
 Commands:
-  health    Show CPU, RAM, and service status (runs sys-health)
-  disk      Check drive usage & top 10 folders [threshold] [path]
-  clean     Preview or clean caches/logs (runs fed-clean)
-  vm        Start, stop, or check VMs (runs vm-toggle)
-  vpn       Check VPN connection status (runs vpn-check)
+  health    Show CPU, RAM, and service status
+  net       Show open ports & traffic
+  disk      Check drive usage & top 10 folders
+  clean     Preview or clean caches/logs
+  vm        Start, stop, or check VMs
+  vpn       Check VPN connection status
   -h, --help  Show this help message
 HELP
 }
@@ -26,14 +27,19 @@ fi
 shift
 
 case "$cmd" in
-  health) exec "$SCRIPT_DIR/sys-health" "$@" ;;
-  clean)  exec "$SCRIPT_DIR/fed-clean" "$@" ;;
-  vm)     exec "$SCRIPT_DIR/vm-toggle" "$@" ;;
-  vpn)    exec "$SCRIPT_DIR/vpn-check" "$@" ;;
+  health) exec "$ROOT_DIR/lib/sys-health" "$@" ;;
+  clean)  exec "$ROOT_DIR/lib/fed-clean" "$@" ;;
+  vm)     exec "$ROOT_DIR/lib/vm-toggle" "$@" ;;
+  vpn)    exec "$ROOT_DIR/lib/vpn-check" "$@" ;;
   disk)
     # shellcheck source=../lib/disk.sh
     source "$ROOT_DIR/lib/disk.sh"
     cmd_disk "$@"
+    ;;
+  net)
+    # shellcheck source=../lib/net.sh
+    source "$ROOT_DIR/lib/net.sh"
+    cmd_net "$@"
     ;;
   *)
     echo "Unknown command: $cmd" >&2
