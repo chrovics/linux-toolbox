@@ -10,92 +10,48 @@
 ![Docker](https://img.shields.io/badge/Docker-Podman-2496ED?style=for-the-badge&logo=docker&logoColor=white)
 ![Git](https://img.shields.io/badge/Git-Toolbox-F05032?style=for-the-badge&logo=git&logoColor=white)
 
-A collection of daily-driver Bash automation scripts for Fedora Linux, QEMU/KVM virtual machines, and OpenVPN lab workflows.
+Modular Bash CLI (`ltool`) for Linux host checks, disk/network inspection, VM control, VPN checks, and safe cleanup. Built with `set -euo pipefail`, dry-run defaults, explicit exit codes, and automatic `NO_COLOR`/TTY handling.
 
-Built with safe defaults (`set -euo pipefail`, double-quoted variables, dry-run mode, clean exit codes, and automatic TTY color handling).
-
-## Structure
+## Layout
 
 ```text
 .
-├── bin/
-│   ├── fed-clean     # Safe Fedora cleanup (dry-run by default)
-│   ├── sys-health    # Color-coded host health snapshot
-│   ├── vm-toggle     # QEMU/KVM VM management wrapper
-│   └── vpn-check     # OpenVPN session and tunnel checker
-└── README.md
+├── bin/ltool          # Entry point symlinked to ~/.local/bin/ltool
+├── lib/
+│   ├── disk.sh        # Read-only df/du threshold report
+│   ├── net.sh         # Listening sockets + ufw/firewalld status
+│   ├── fed-clean      # Fedora cleanup (dry-run by default)
+│   ├── sys-health     # CPU, RAM, disk, and systemd snapshot
+│   ├── vm-toggle      # libvirt/virsh VM lifecycle helper
+│   └── vpn-check      # OpenVPN process and tunnel check
+└── tests/smoke.sh     # Exit-code and routing smoke checks
 ```
 
-## Included Scripts
+## Install
 
-| Script | Description |
-| :--- | :--- |
-| `bin/sys-health` | Color-coded snapshot of CPU/RAM load, disk usage (threshold alerts), failed `systemd` units, and recent boot errors. |
-| `bin/fed-clean` | Safe Fedora cleanup tool (**dry-run by default**) for DNF cache, `journalctl` logs, unused Flatpak runtimes, and dangling Docker/Podman images. |
-| `bin/vm-toggle` | Lightweight `virsh` wrapper to list, start, stop, reboot, or toggle QEMU/KVM virtual machines from the terminal. |
-| `bin/vpn-check` | Checks currently active OpenVPN processes, `tun`/`tap` interfaces, and assigned IPv4 addresses. |
+```bash
+git clone git@github.com:chrovics/Linux-Toolbox.git
+cd Linux-Toolbox
+chmod +x bin/ltool lib/* tests/smoke.sh
+mkdir -p ~/.local/bin
+ln -sf "$PWD/bin/ltool" ~/.local/bin/ltool
+./tests/smoke.sh
+```
 
-## Requirements
-
-- **OS:** Fedora Linux (most scripts work on other systemd-based distros)
-- **Optional tools** (skipped gracefully if missing): `flatpak`, `docker`, `podman`, `libvirt` / `virsh`, `openvpn`
-
-## Installation
-
-1. **Clone the repository:**
-   ```bash
-   git clone git@github.com:chrovics/Linux-Toolbox.git
-   cd Linux-Toolbox
-   ```
-
-2. **Make scripts executable and symlink them to `~/.local/bin`:**
-   ```bash
-   chmod +x bin/*
-   mkdir -p ~/.local/bin
-   ln -s "$PWD"/bin/* ~/.local/bin/
-   ```
-
-3. **Ensure `~/.local/bin` is in your `$PATH`:**
-   ```bash
-   # For zsh (~/.zshrc) or bash (~/.bashrc)
-   export PATH="$HOME/.local/bin:$PATH"
-   ```
-   Reload your shell:
-   ```bash
-   source ~/.zshrc   # or source ~/.bashrc
-   ```
+Ensure `~/.local/bin` is in `PATH` (`export PATH="$HOME/.local/bin:$PATH"`).
 
 ## Usage
 
-### `sys-health`
-```bash
-sys-health
-```
-Displays a concise snapshot of CPU/RAM pressure, filesystem usage (highlighting >=80% in yellow and >=90% in red), failed `systemd` units, and the last 5 boot errors.
+| Command | Purpose |
+| :--- | :--- |
+| `ltool health` | Host CPU/RAM, disk alerts, failed units, recent boot errors |
+| `ltool disk [pct] [path]` | Read-only mount check and top directories (`80` / `/` defaults) |
+| `ltool net` | TCP/UDP listeners (`ss -tulnp`) and `ufw` or `firewall-cmd` state |
+| `ltool clean [--apply] [--days N]` | Preview or clean DNF, journal, Flatpak, and image caches |
+| `ltool vm [name] [start\|stop\|list]` | Manage QEMU/KVM guests via `virsh` |
+| `ltool vpn` | Active OpenVPN processes and `tun`/`tap` IPv4 addresses |
 
-### `fed-clean`
-```bash
-fed-clean                  # Dry-run: preview what would be cleaned and current sizes
-fed-clean --apply          # Actually perform cleanup
-fed-clean -a --days 7      # Vacuum journalctl logs older than 7 days (default: 14)
-```
+## Caveats
 
-### `vm-toggle`
-```bash
-vm-toggle                         # List all VMs with color-coded states
-vm-toggle win11                   # Toggle VM (start if shut off, shutdown if running)
-vm-toggle win11 start             # Explicitly start a VM
-vm-toggle win11 stop --force      # Force stop (virsh destroy)
-vm-toggle -c qemu:///session list # Use user-session libvirt
-```
-
-### `vpn-check`
-```bash
-vpn-check
-```
-Lists active OpenVPN processes and any active `tun`/`tap` tunnel interfaces with their assigned IPv4 addresses.
-
-## Notes
-
-- All scripts support `--help` / `-h` for quick reference.
-- ANSI colors automatically disable when stdout is not a TTY or when `NO_COLOR` is set.
+- **Fedora-first:** `clean` targets Fedora/DNF tooling; optional integrations (`flatpak`, `docker`, `podman`, `virsh`, `openvpn`) are skipped if absent.
+- **Visibility limits:** Unprivileged `ss` can omit root process names, and `ufw status` does not reflect Docker-published `iptables` rules.
